@@ -1,8 +1,13 @@
 <script lang="ts">
 	import type { AssetSnapshot } from '#lib/types';
-	import { formatCurrency as formatCur } from '#lib/utils';
+	import { formatCurrency as formatCur, buildSmoothSvgPath } from '#lib/utils';
 	import { appState } from '#lib/state.svelte';
 	import { Activity, Clock } from '@lucide/svelte';
+
+	const CHART_HEIGHT = 220;
+	const CHART_PAD = { top: 20, right: 16, bottom: 36, left: 16 };
+	const CHART_BOTTOM_Y = CHART_HEIGHT - CHART_PAD.bottom;
+	const USABLE_HEIGHT = CHART_BOTTOM_Y - CHART_PAD.top;
 
 	let {
 		history = [],
@@ -17,6 +22,7 @@
 	let containerEl = $state<HTMLDivElement | null>(null);
 	let containerWidth = $state<number>(800);
 	let hoveredIndex = $state<number | null>(null);
+	const viewBoxWidth = $derived(Math.max(containerWidth, 320));
 
 	function formatCurrency(val: number) {
 		return formatCur(val, appState.settings.currencySymbol);
@@ -41,7 +47,13 @@
 		y: number;
 	}
 
-	const chartPoints = $derived.by<Point[]>(() => {
+	interface TimeTick {
+		x: number;
+		label: string;
+		anchor: 'start' | 'middle' | 'end';
+	}
+
+	const chartData = $derived.by<{ points: Point[]; ticks: TimeTick[] }>(() => {
 		// Clean and sort history
 		let pointsList: Array<{ timestamp: number; value: number; initial: number }> = [];
 
@@ -91,18 +103,14 @@
 
 		const valRange = maxVal > minVal ? maxVal - minVal : 1;
 
-		const viewBoxWidth = Math.max(containerWidth, 320);
-		const viewBoxHeight = 220;
-		const pad = { top: 20, right: 16, bottom: 36, left: 16 };
-		const usableWidth = viewBoxWidth - pad.left - pad.right;
-		const usableHeight = viewBoxHeight - pad.top - pad.bottom;
+		const usableWidth = viewBoxWidth - CHART_PAD.left - CHART_PAD.right;
 
-		return pointsList.map((p) => {
+		const points = pointsList.map((p) => {
 			const normX = (p.timestamp - minTime) / timeSpan;
 			const normY = (p.value - minVal) / valRange;
 
-			const x = pad.left + normX * usableWidth;
-			const y = pad.top + (1 - normY) * usableHeight;
+			const x = CHART_PAD.left + normX * usableWidth;
+			const y = CHART_PAD.top + (1 - normY) * USABLE_HEIGHT;
 
 			return {
 				timestamp: p.timestamp,
@@ -113,22 +121,40 @@
 				y
 			};
 		});
+
+		// Evenly spaced X-axis ticks in time
+		const tickCount = viewBoxWidth < 480 ? 3 : 5;
+		const showTimeInTicks = timeSpan < 48 * 3600 * 1000;
+		const ticks: TimeTick[] = [];
+		for (let i = 0; i < tickCount; i++) {
+			const ratio = i / (tickCount - 1);
+			const ts = minTime + ratio * timeSpan;
+			const x = CHART_PAD.left + ratio * usableWidth;
+			const anchor: 'start' | 'middle' | 'end' =
+				i === 0 ? 'start' : i === tickCount - 1 ? 'end' : 'middle';
+			ticks.push({
+				x,
+				label: formatTimestamp(ts, showTimeInTicks || i === tickCount - 1),
+				anchor
+			});
+		}
+
+		return { points, ticks };
 	});
 
+	const chartPoints = $derived(chartData.points);
+	const xTicks = $derived(chartData.ticks);
+
 	// SVG Path definitions
-	const linePath = $derived.by(() => {
-		if (chartPoints.length === 0) return '';
-		return chartPoints.reduce((acc, pt, idx) => {
-			return idx === 0 ? `M ${pt.x} ${pt.y}` : `${acc} L ${pt.x} ${pt.y}`;
-		}, '');
-	});
+	const linePath = $derived(
+		buildSmoothSvgPath(chartPoints, { minY: CHART_PAD.top, maxY: CHART_BOTTOM_Y })
+	);
 
 	const areaPath = $derived.by(() => {
 		if (chartPoints.length === 0) return '';
 		const first = chartPoints[0];
 		const last = chartPoints[chartPoints.length - 1];
-		const bottomY = 220 - 36;
-		return `${linePath} L ${last.x} ${bottomY} L ${first.x} ${bottomY} Z`;
+		return `${linePath} L ${last.x.toFixed(1)} ${CHART_BOTTOM_Y} L ${first.x.toFixed(1)} ${CHART_BOTTOM_Y} Z`;
 	});
 
 	// Metrics
@@ -139,11 +165,11 @@
 		chartPoints.length > 0 ? Math.min(...chartPoints.map((p) => p.value)) : 0
 	);
 
-	function handleMouseMove(e: MouseEvent) {
+	function selectClosestPoint(clientX: number) {
 		if (!containerEl || chartPoints.length === 0) return;
 		const rect = containerEl.getBoundingClientRect();
-		const mouseX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-		const scaleX = (mouseX / rect.width) * Math.max(containerWidth, 320);
+		const localX = Math.max(0, Math.min(rect.width, clientX - rect.left));
+		const scaleX = (localX / rect.width) * viewBoxWidth;
 
 		let closestIdx = 0;
 		let minDiff = Infinity;
@@ -157,22 +183,14 @@
 		hoveredIndex = closestIdx;
 	}
 
-	function handleTouchMove(e: TouchEvent) {
-		if (!containerEl || chartPoints.length === 0 || !e.touches[0]) return;
-		const rect = containerEl.getBoundingClientRect();
-		const touchX = Math.max(0, Math.min(rect.width, e.touches[0].clientX - rect.left));
-		const scaleX = (touchX / rect.width) * Math.max(containerWidth, 320);
+	function handleMouseMove(e: MouseEvent) {
+		selectClosestPoint(e.clientX);
+	}
 
-		let closestIdx = 0;
-		let minDiff = Infinity;
-		for (let i = 0; i < chartPoints.length; i++) {
-			const diff = Math.abs(chartPoints[i].x - scaleX);
-			if (diff < minDiff) {
-				minDiff = diff;
-				closestIdx = i;
-			}
+	function handleTouchMove(e: TouchEvent) {
+		if (e.touches[0]) {
+			selectClosestPoint(e.touches[0].clientX);
 		}
-		hoveredIndex = closestIdx;
 	}
 
 	const activeHovered = $derived(
@@ -225,7 +243,7 @@
 	>
 		<svg
 			class="w-full h-full overflow-visible"
-			viewBox="0 0 {Math.max(containerWidth, 320)} 220"
+			viewBox="0 0 {viewBoxWidth} {CHART_HEIGHT}"
 			preserveAspectRatio="none"
 		>
 			<defs>
@@ -243,14 +261,14 @@
 			</defs>
 
 			<!-- Ambient Oscilloscope Grid -->
-			<rect width="100%" height="184" fill="url(#hwGrid)" opacity="0.45" />
+			<rect width="100%" height={CHART_BOTTOM_Y} fill="url(#hwGrid)" opacity="0.45" />
 
 			<!-- Baseline Horizon Line -->
 			<line
-				x1="16"
-				y1="184"
-				x2="{Math.max(containerWidth, 320) - 16}"
-				y2="184"
+				x1={CHART_PAD.left}
+				y1={CHART_BOTTOM_Y}
+				x2={viewBoxWidth - CHART_PAD.right}
+				y2={CHART_BOTTOM_Y}
 				stroke="#1c3322"
 				stroke-width="1"
 			/>
@@ -310,33 +328,39 @@
 				/>
 			{/if}
 
-			<!-- X-Axis Timestamp Ticks -->
-			{#if chartPoints.length > 0}
-				<!-- First Timestamp -->
+			<!-- X-Axis Timestamp Ticks (Equally Spaced in Time) -->
+			{#each xTicks as tick, idx}
+				{@const isLast = idx === xTicks.length - 1}
+				<line
+					x1={tick.x}
+					y1={CHART_PAD.top}
+					x2={tick.x}
+					y2={CHART_BOTTOM_Y}
+					stroke="#16291b"
+					stroke-width="0.7"
+					stroke-dasharray="2 3"
+					opacity="0.7"
+				/>
+				<line
+					x1={tick.x}
+					y1={CHART_BOTTOM_Y}
+					x2={tick.x}
+					y2={CHART_BOTTOM_Y + 4}
+					stroke={isLast ? '#82b896' : '#57534e'}
+					stroke-width="1"
+				/>
 				<text
-					x={chartPoints[0].x}
+					x={tick.x}
 					y="204"
 					font-size="10"
 					font-family="monospace"
-					fill="#57534e"
-					text-anchor="start"
+					fill={isLast ? '#82b896' : '#57534e'}
+					text-anchor={tick.anchor}
+					font-weight={isLast ? 'bold' : 'normal'}
 				>
-					{formatTimestamp(chartPoints[0].timestamp, false)}
+					{tick.label}
 				</text>
-
-				<!-- Last Timestamp -->
-				<text
-					x={chartPoints[chartPoints.length - 1].x}
-					y="204"
-					font-size="10"
-					font-family="monospace"
-					fill="#82b896"
-					text-anchor="end"
-					font-weight="bold"
-				>
-					{formatTimestamp(chartPoints[chartPoints.length - 1].timestamp, true)}
-				</text>
-			{/if}
+			{/each}
 		</svg>
 
 		<!-- Tooltip Card Over Cursor -->
@@ -345,7 +369,7 @@
 			{@const pct = activeHovered.initial > 0 ? (delta / activeHovered.initial) * 100 : 0}
 			<div
 				class="pointer-events-none absolute z-30 p-2.5 rounded-lg bg-[#141411] border border-[#2e2e28] shadow-2xl text-xs space-y-1 backdrop-blur-md"
-				style={`left: ${Math.min(Math.max(activeHovered.x - 70, 8), Math.max(containerWidth, 320) - 150)}px; top: ${Math.max(activeHovered.y - 75, 8)}px;`}
+				style={`left: ${Math.min(Math.max(activeHovered.x - 70, 8), viewBoxWidth - 150)}px; top: ${Math.max(activeHovered.y - 75, 8)}px;`}
 			>
 				<div class="text-[10px] font-mono text-stone-400 flex items-center gap-1">
 					<Clock class="w-3 h-3 text-[#f97316]" />

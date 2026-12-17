@@ -11,7 +11,7 @@ const CATEGORY_RULES: Array<{ target: string; regex: RegExp }> = [
 	},
 	{
 		target: 'Food',
-		regex: /\b(?:lunch|dinner|breakfast|food|swiggy|zomato|cafe|coffee|tea|restaurant|snacks?|snacking|mess|grocery|zepto|blinkit|instamart)\b/i
+		regex: /\b(?:lunch|dinner|breakfast|food|swiggy|zomato|cafe|coffee|tea|restaurant|snacks?|snacking|mess|grocery|zepto|blinkit|instamart|eggs?)\b/i
 	}
 ];
 
@@ -183,5 +183,74 @@ export function getCategoryStyle(category?: string | null): CategoryStyle {
 		bgColor: `${color}18`,
 		badgeStyle: `border-color: ${color}45; color: ${color}; text-shadow: 0 0 8px ${color}35;`
 	};
+}
+
+/**
+ * Build a smooth SVG path through points using Fritsch-Carlson monotone cubic interpolation
+ * so non-uniformly spaced X coordinates never overshoot or loop backwards.
+ */
+export function buildSmoothSvgPath(
+	pts: ReadonlyArray<{ x: number; y: number }>,
+	bounds?: { minY?: number; maxY?: number }
+): string {
+	const n = pts.length;
+	if (n === 0) return '';
+	if (n === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+	if (n === 2) {
+		return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
+	}
+
+	const dx: number[] = new Array(n - 1);
+	const slopes: number[] = new Array(n - 1);
+	for (let i = 0; i < n - 1; i++) {
+		dx[i] = pts[i + 1].x - pts[i].x;
+		slopes[i] = dx[i] > 1e-6 ? (pts[i + 1].y - pts[i].y) / dx[i] : 0;
+	}
+
+	const tangents: number[] = new Array(n);
+	tangents[0] = slopes[0];
+	tangents[n - 1] = slopes[n - 2];
+
+	for (let i = 1; i < n - 1; i++) {
+		if (slopes[i - 1] * slopes[i] <= 0) {
+			tangents[i] = 0;
+		} else {
+			const w1 = 2 * dx[i] + dx[i - 1];
+			const w2 = dx[i] + 2 * dx[i - 1];
+			tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+		}
+	}
+
+	for (let i = 0; i < n - 1; i++) {
+		if (Math.abs(slopes[i]) < 1e-9) {
+			tangents[i] = 0;
+			tangents[i + 1] = 0;
+		} else {
+			const alpha = tangents[i] / slopes[i];
+			const beta = tangents[i + 1] / slopes[i];
+			const hyp = Math.hypot(alpha, beta);
+			if (hyp > 3) {
+				const scale = 3 / hyp;
+				tangents[i] = scale * alpha * slopes[i];
+				tangents[i + 1] = scale * beta * slopes[i];
+			}
+		}
+	}
+
+	const minY = bounds?.minY ?? -Infinity;
+	const maxY = bounds?.maxY ?? Infinity;
+	const clampY = (y: number) => Math.min(maxY, Math.max(minY, y));
+
+	let path = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+	for (let i = 0; i < n - 1; i++) {
+		const h = dx[i] / 3;
+		const cp1x = pts[i].x + h;
+		const cp1y = clampY(pts[i].y + tangents[i] * h);
+		const cp2x = pts[i + 1].x - h;
+		const cp2y = clampY(pts[i + 1].y - tangents[i + 1] * h);
+		path += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${pts[i + 1].x.toFixed(1)} ${pts[i + 1].y.toFixed(1)}`;
+	}
+
+	return path;
 }
 
